@@ -8,12 +8,16 @@ All operations are idempotent and safe to call from multiple EventBus instances.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from . import db
 
 MAX_ATTEMPTS = 3
+# A delivery still 'processing' after this long was claimed by a process that
+# died, was cancelled, or failed to write the result. Well above the time a
+# handler normally takes, so a slow handler is not delivered twice.
+STALE_CLAIM_SECONDS = 15 * 60
 
 OUTBOX_TABLE = "event_outbox"
 SUBSCRIPTIONS_TABLE = "event_subscriptions"
@@ -173,6 +177,44 @@ class EventOutbox:
             (utcnow(), subscription, event_id, max_attempts),
         )
         return bool(getattr(cursor, "rowcount", 0))
+
+    async def reap_stale_deliveries(self, *, stale_after: float = STALE_CLAIM_SECONDS,
+                                    max_attempts: int = MAX_ATTEMPTS,
+                                    now: datetime | None = None) -> dict[str, int]:
+        """Return stale 'processing' claims to 'pending', or dead-letter them.
+
+        A claim older than ``stale_after`` seconds counts as an attempt. Below
+        the cap the row goes back to 'pending' so the drain retries it; at the
+        cap it becomes 'failed', which retention prunes. Each row is changed
+        with a compare-and-swap on its status and claim time, so concurrent
+        drains reap a row at most once.
+
+        Delivery is at-least-once: the handler may already have run before the
+        process died, so durable handlers must tolerate a redelivery.
+        """
+        await self.ensure_schema()
+        now = now or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=stale_after)).isoformat()
+        rows = await db.fetchall(
+            f"SELECT subscription, event_id, attempts, updated_at FROM {DELIVERIES_TABLE} "
+            "WHERE status='processing' AND updated_at < ? ORDER BY updated_at",
+            (cutoff,),
+        )
+        stats = {"reaped": 0, "dead_lettered": 0}
+        for row in rows:
+            attempts = int(row["attempts"]) + 1
+            status = "failed" if attempts >= max_attempts else "pending"
+            error = f"stale claim: still processing since {row['updated_at']}"
+            cursor = await db.execute(
+                f"""UPDATE {DELIVERIES_TABLE}
+                    SET status=?, attempts=?, last_error=?, updated_at=?
+                    WHERE subscription=? AND event_id=? AND status='processing' AND updated_at=?""",
+                (status, attempts, error, now.isoformat(),
+                 row["subscription"], row["event_id"], row["updated_at"]),
+            )
+            if getattr(cursor, "rowcount", 0):
+                stats["dead_lettered" if status == "failed" else "reaped"] += 1
+        return stats
 
     async def mark_delivery(self, subscription: str, event_id: str, *, status: str,
                             attempts: int, error: str | None = None) -> None:

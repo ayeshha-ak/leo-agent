@@ -1402,12 +1402,27 @@ class EventBus:
         self, *, limit: int = 20, subscription: str | None = None,
         max_attempts: int = MAX_ATTEMPTS,
     ) -> dict[str, int]:
-        """Retry pending durable deliveries; failures dead-letter after the cap."""
-        stats: dict[str, int] = {"claimed": 0, "no_handler": 0, "errors": 0}
+        """Retry pending durable deliveries; failures dead-letter after the cap.
+
+        Stale 'processing' claims (a crash, a cancellation or a failed status
+        write between claim and mark) are reaped first, so they are retried in
+        this drain or dead-lettered instead of being stuck forever.
+        """
+        stats: dict[str, int] = {"claimed": 0, "no_handler": 0, "errors": 0,
+                                 "reaped": 0, "dead_lettered": 0}
         if not self._persist:
             return stats
         self._draining_depth += 1
         try:
+            try:
+                reaped = await self._outbox.reap_stale_deliveries(max_attempts=max_attempts)
+            except Exception as exc:  # noqa: BLE001 - the normal retry still runs
+                stats["errors"] += 1
+                self._log.warning("stale delivery reap failed", extra={"error": str(exc)})
+            else:
+                stats.update(reaped)
+                if reaped["reaped"] or reaped["dead_lettered"]:
+                    self._log.warning("stale event deliveries reaped", extra=reaped)
             try:
                 rows = await self._outbox.pending_deliveries(
                     subscription, max(1, min(int(limit), 500))
